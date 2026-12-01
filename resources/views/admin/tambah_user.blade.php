@@ -250,9 +250,9 @@
                                 <th class="text-center text-[10px] font-bold text-slate-500 uppercase tracking-wider pb-2">Aksi</th>
                             </tr>
                         </thead>
-                        <tbody class="divide-y divide-slate-50">
-                            @foreach($existingUsers as $u)
-                            <tr class="hover:bg-slate-50 transition">
+                        <tbody id="userTableBody" class="divide-y divide-slate-50">
+                            @foreach($existingUsers as $index => $u)
+                            <tr class="user-row hover:bg-slate-50 transition {{ $index >= 10 ? 'hidden' : '' }}">
                                 <td class="py-2.5 pr-4">
                                     <span class="font-bold text-slate-800 text-xs">{{ $u->username }}</span>
                                 </td>
@@ -293,6 +293,12 @@
                         </tbody>
                     </table>
                 </div>
+
+                {{-- Pagination User Pustakawan Aktif (Maksimal 10 per Halaman) --}}
+                <div id="userTablePagination" class="hidden flex-col sm:flex-row items-center justify-between gap-3 pt-4 mt-4 border-t border-slate-100">
+                    <p id="userPaginationInfo" class="text-xs text-slate-500 font-medium"></p>
+                    <div id="userPaginationControls" class="flex items-center gap-1.5 flex-wrap justify-center"></div>
+                </div>
             </div>
 
         </main>
@@ -318,6 +324,97 @@
                 }
             });
         }
+
+        // Pagination User Pustakawan Aktif (10 per halaman)
+        const USERS_PER_PAGE = 10;
+        let currentUserPage = 1;
+
+        function renderUserPage(page = 1) {
+            const rows = Array.from(document.querySelectorAll('#userTableBody tr.user-row'));
+            const totalItems = rows.length;
+            const totalPages = Math.max(1, Math.ceil(totalItems / USERS_PER_PAGE));
+            currentUserPage = Math.min(Math.max(1, page), totalPages);
+
+            const startIdx = (currentUserPage - 1) * USERS_PER_PAGE;
+            const endIdx = Math.min(startIdx + USERS_PER_PAGE, totalItems);
+
+            rows.forEach((row, idx) => {
+                if (idx >= startIdx && idx < endIdx) {
+                    row.classList.remove('hidden');
+                } else {
+                    row.classList.add('hidden');
+                }
+            });
+
+            const paginationWrap = document.getElementById('userTablePagination');
+            const paginationInfo = document.getElementById('userPaginationInfo');
+            const paginationControls = document.getElementById('userPaginationControls');
+            if (!paginationWrap || !paginationInfo || !paginationControls) return;
+
+            if (totalPages <= 1) {
+                paginationWrap.classList.add('hidden');
+                paginationWrap.classList.remove('flex');
+                return;
+            }
+
+            paginationWrap.classList.remove('hidden');
+            paginationWrap.classList.add('flex');
+            paginationInfo.textContent = `Menampilkan ${startIdx + 1}–${endIdx} dari ${totalItems} akun`;
+
+            const pages = [];
+            for (let p = 1; p <= totalPages; p++) {
+                if (p === 1 || p === totalPages || Math.abs(p - currentUserPage) <= 1) {
+                    pages.push(p);
+                } else if (pages[pages.length - 1] !== '...') {
+                    pages.push('...');
+                }
+            }
+
+            const prevDisabled = currentUserPage <= 1;
+            const nextDisabled = currentUserPage >= totalPages;
+
+            let controlsHtml = `
+                <button type="button" onclick="renderUserPage(${currentUserPage - 1})" ${prevDisabled ? 'disabled' : ''}
+                    class="inline-flex items-center justify-center w-8 h-8 rounded-lg border text-xs font-bold transition ${prevDisabled ? 'border-slate-100 text-slate-300 cursor-not-allowed bg-slate-50' : 'border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-[#106c38] hover:text-[#106c38] cursor-pointer bg-white'}"
+                    aria-label="Halaman sebelumnya">
+                    <i class="ph ph-caret-left"></i>
+                </button>
+            `;
+
+            pages.forEach(p => {
+                if (p === '...') {
+                    controlsHtml += `<span class="px-1.5 text-xs text-slate-400 font-semibold">…</span>`;
+                } else if (p === currentUserPage) {
+                    controlsHtml += `
+                        <button type="button" aria-current="page"
+                            class="inline-flex items-center justify-center min-w-[2rem] h-8 px-2.5 rounded-lg text-xs font-bold text-white bg-[#106c38] shadow-xs cursor-default">
+                            ${p}
+                        </button>
+                    `;
+                } else {
+                    controlsHtml += `
+                        <button type="button" onclick="renderUserPage(${p})"
+                            class="inline-flex items-center justify-center min-w-[2rem] h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 hover:border-[#106c38] hover:text-[#106c38] transition cursor-pointer">
+                            ${p}
+                        </button>
+                    `;
+                }
+            });
+
+            controlsHtml += `
+                <button type="button" onclick="renderUserPage(${currentUserPage + 1})" ${nextDisabled ? 'disabled' : ''}
+                    class="inline-flex items-center justify-center w-8 h-8 rounded-lg border text-xs font-bold transition ${nextDisabled ? 'border-slate-100 text-slate-300 cursor-not-allowed bg-slate-50' : 'border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-[#106c38] hover:text-[#106c38] cursor-pointer bg-white'}"
+                    aria-label="Halaman berikutnya">
+                    <i class="ph ph-caret-right"></i>
+                </button>
+            `;
+
+            paginationControls.innerHTML = controlsHtml;
+        }
+
+        document.addEventListener('DOMContentLoaded', function () {
+            renderUserPage(1);
+        });
     </script>
 
 </body>
