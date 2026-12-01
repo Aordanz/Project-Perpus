@@ -305,7 +305,7 @@
                             </tr>
                         </thead>
                         <tbody id="tableBody" class="divide-y divide-slate-50">
-                            @foreach($stats as $index => $user)
+                            @foreach($stats->take(5) as $index => $user)
                             @php
                                 $total = $user['jumlah_cover'] + $user['jumlah_ringkasan'];
                                 $rank = $index + 1;
@@ -355,6 +355,12 @@
                             @endforeach
                         </tbody>
                     </table>
+                </div>
+
+                {{-- Pagination Rincian Per Akun --}}
+                <div id="tablePagination" class="hidden flex-col sm:flex-row items-center justify-between gap-3 pt-4 mt-4 border-t border-slate-100">
+                    <p id="paginationInfo" class="text-xs text-slate-500 font-medium"></p>
+                    <div id="paginationControls" class="flex items-center gap-1.5 flex-wrap justify-center"></div>
                 </div>
             </div>
 
@@ -599,71 +605,8 @@
 
             document.getElementById('tableRowCount').innerText = totalUser;
 
-            // Update Table Body
-            const tbody = document.getElementById('tableBody');
-            const tableWrapper = document.getElementById('tableWrapper');
-            const emptyState = document.getElementById('tableEmptyState');
-
-            if (activeList.length === 0) {
-                tableWrapper.classList.add('hidden');
-                emptyState.classList.remove('hidden');
-                emptyState.classList.add('flex');
-            } else {
-                emptyState.classList.add('hidden');
-                emptyState.classList.remove('flex');
-                tableWrapper.classList.remove('hidden');
-
-                let rowsHtml = '';
-                activeList.forEach((u, idx) => {
-                    const rank = idx + 1;
-                    const cCover = parseInt(u.jumlah_cover) || 0;
-                    const cRingkasan = parseInt(u.jumlah_ringkasan) || 0;
-                    const cTotal = cCover + cRingkasan;
-
-                    let rankBadge = `<span class="text-xs text-slate-600 font-bold">${rank}</span>`;
-                    if (rank === 1) rankBadge = `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black shadow-sm" style="background-color: #d97706; color: #ffffff;" title="Peringkat 1">1</span>`;
-                    else if (rank === 2) rankBadge = `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black shadow-sm" style="background-color: #64748b; color: #ffffff;" title="Peringkat 2">2</span>`;
-                    else if (rank === 3) rankBadge = `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black shadow-sm" style="background-color: #b45309; color: #ffffff;" title="Peringkat 3">3</span>`;
-
-                    const initial = (u.username ? u.username.charAt(0) : 'U').toUpperCase();
-
-                    rowsHtml += `
-                        <tr class="hover:bg-slate-50/70 transition group">
-                            <td class="py-3 pr-3 text-center">${rankBadge}</td>
-                            <td class="py-3 pr-3">
-                                <div class="flex items-center gap-2">
-                                    <div class="w-7 h-7 rounded-lg bg-[#106c38]/10 text-[#106c38] flex items-center justify-center text-xs font-bold flex-shrink-0">
-                                        ${initial}
-                                    </div>
-                                    <span class="font-bold text-slate-800 text-xs">${u.username || '-'}</span>
-                                </div>
-                            </td>
-                            <td class="py-3 pr-3 hidden sm:table-cell">
-                                <span class="text-xs text-slate-700 font-medium">${u.nama_lengkap || '-'}</span>
-                            </td>
-                            <td class="py-3 pr-3 hidden md:table-cell">
-                                <span class="text-xs text-slate-500">${u.keterangan || '-'}</span>
-                            </td>
-                            <td class="py-3 pr-3 text-center">
-                                <span class="inline-flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 font-bold text-xs px-2.5 py-1 rounded-lg min-w-[3rem]">
-                                    ${cCover.toLocaleString('id-ID')}
-                                </span>
-                            </td>
-                            <td class="py-3 pr-3 text-center">
-                                <span class="inline-flex items-center justify-center gap-1 bg-amber-50 text-amber-700 font-bold text-xs px-2.5 py-1 rounded-lg min-w-[3rem]">
-                                    ${cRingkasan.toLocaleString('id-ID')}
-                                </span>
-                            </td>
-                            <td class="py-3 text-center">
-                                <span class="inline-flex items-center justify-center font-black text-xs text-white bg-[#106c38] px-3 py-1 rounded-lg min-w-[3rem] shadow-xs">
-                                    ${cTotal.toLocaleString('id-ID')}
-                                </span>
-                            </td>
-                        </tr>
-                    `;
-                });
-                tbody.innerHTML = rowsHtml;
-            }
+            // Update Table Body (dengan pagination 5 akun per halaman)
+            renderTablePage(activeList, 1);
 
             // Update Chart
             const top10 = activeList.slice(0, 10);
@@ -673,12 +616,182 @@
             renderChart(chartLabels, chartCovers, chartRingkasan);
         }
 
-        // Jalankan render chart awal
+        // =========================================================
+        // Pagination Rincian Per Akun (Maksimal 5 Akun per Halaman)
+        // =========================================================
+        const ITEMS_PER_PAGE = 5;
+        let currentTableList = Array.isArray(allStats) ? allStats : [];
+        let currentTablePage = 1;
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function goToTablePage(page) {
+            const totalPages = Math.max(1, Math.ceil(currentTableList.length / ITEMS_PER_PAGE));
+            const safePage = Math.min(Math.max(1, page), totalPages);
+            renderTablePage(currentTableList, safePage);
+        }
+
+        function renderTablePage(list, page = 1) {
+            currentTableList = Array.isArray(list) ? list : [];
+            const totalItems = currentTableList.length;
+            const totalPages = Math.max(1, Math.ceil(totalItems / ITEMS_PER_PAGE));
+            currentTablePage = Math.min(Math.max(1, page), totalPages);
+
+            const tbody = document.getElementById('tableBody');
+            const tableWrapper = document.getElementById('tableWrapper');
+            const emptyState = document.getElementById('tableEmptyState');
+            const paginationWrap = document.getElementById('tablePagination');
+            const paginationInfo = document.getElementById('paginationInfo');
+            const paginationControls = document.getElementById('paginationControls');
+
+            if (totalItems === 0) {
+                tableWrapper.classList.add('hidden');
+                emptyState.classList.remove('hidden');
+                emptyState.classList.add('flex');
+                if (paginationWrap) {
+                    paginationWrap.classList.add('hidden');
+                    paginationWrap.classList.remove('flex');
+                }
+                return;
+            }
+
+            emptyState.classList.add('hidden');
+            emptyState.classList.remove('flex');
+            tableWrapper.classList.remove('hidden');
+
+            const startIdx = (currentTablePage - 1) * ITEMS_PER_PAGE;
+            const endIdx = Math.min(startIdx + ITEMS_PER_PAGE, totalItems);
+            const pageItems = currentTableList.slice(startIdx, endIdx);
+
+            let rowsHtml = '';
+            pageItems.forEach((u, idx) => {
+                const rank = startIdx + idx + 1;
+                const cCover = parseInt(u.jumlah_cover) || 0;
+                const cRingkasan = parseInt(u.jumlah_ringkasan) || 0;
+                const cTotal = cCover + cRingkasan;
+
+                let rankBadge = `<span class="text-xs text-slate-600 font-bold">${rank}</span>`;
+                if (rank === 1) rankBadge = `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black shadow-sm" style="background-color: #d97706; color: #ffffff;" title="Peringkat 1">1</span>`;
+                else if (rank === 2) rankBadge = `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black shadow-sm" style="background-color: #64748b; color: #ffffff;" title="Peringkat 2">2</span>`;
+                else if (rank === 3) rankBadge = `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black shadow-sm" style="background-color: #b45309; color: #ffffff;" title="Peringkat 3">3</span>`;
+
+                const initial = escapeHtml((u.username ? u.username.charAt(0) : 'U').toUpperCase());
+
+                rowsHtml += `
+                    <tr class="hover:bg-slate-50/70 transition group">
+                        <td class="py-3 pr-3 text-center">${rankBadge}</td>
+                        <td class="py-3 pr-3">
+                            <div class="flex items-center gap-2">
+                                <div class="w-7 h-7 rounded-lg bg-[#106c38]/10 text-[#106c38] flex items-center justify-center text-xs font-bold flex-shrink-0">
+                                    ${initial}
+                                </div>
+                                <span class="font-bold text-slate-800 text-xs">${escapeHtml(u.username || '-')}</span>
+                            </div>
+                        </td>
+                        <td class="py-3 pr-3 hidden sm:table-cell">
+                            <span class="text-xs text-slate-700 font-medium">${escapeHtml(u.nama_lengkap || '-')}</span>
+                        </td>
+                        <td class="py-3 pr-3 hidden md:table-cell">
+                            <span class="text-xs text-slate-500">${escapeHtml(u.keterangan || '-')}</span>
+                        </td>
+                        <td class="py-3 pr-3 text-center">
+                            <span class="inline-flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 font-bold text-xs px-2.5 py-1 rounded-lg min-w-[3rem]">
+                                ${cCover.toLocaleString('id-ID')}
+                            </span>
+                        </td>
+                        <td class="py-3 pr-3 text-center">
+                            <span class="inline-flex items-center justify-center gap-1 bg-amber-50 text-amber-700 font-bold text-xs px-2.5 py-1 rounded-lg min-w-[3rem]">
+                                ${cRingkasan.toLocaleString('id-ID')}
+                            </span>
+                        </td>
+                        <td class="py-3 text-center">
+                            <span class="inline-flex items-center justify-center font-black text-xs text-white bg-[#106c38] px-3 py-1 rounded-lg min-w-[3rem] shadow-xs">
+                                ${cTotal.toLocaleString('id-ID')}
+                            </span>
+                        </td>
+                    </tr>
+                `;
+            });
+            tbody.innerHTML = rowsHtml;
+
+            // Render tombol pagination hanya jika lebih dari 1 halaman (> 5 akun)
+            if (!paginationWrap || !paginationInfo || !paginationControls) return;
+
+            if (totalPages <= 1) {
+                paginationWrap.classList.add('hidden');
+                paginationWrap.classList.remove('flex');
+                return;
+            }
+
+            paginationWrap.classList.remove('hidden');
+            paginationWrap.classList.add('flex');
+            paginationInfo.textContent = `Menampilkan ${startIdx + 1}–${endIdx} dari ${totalItems} akun`;
+
+            const pages = [];
+            for (let p = 1; p <= totalPages; p++) {
+                if (p === 1 || p === totalPages || Math.abs(p - currentTablePage) <= 1) {
+                    pages.push(p);
+                } else if (pages[pages.length - 1] !== '...') {
+                    pages.push('...');
+                }
+            }
+
+            const prevDisabled = currentTablePage <= 1;
+            const nextDisabled = currentTablePage >= totalPages;
+
+            let controlsHtml = `
+                <button type="button" onclick="goToTablePage(${currentTablePage - 1})" ${prevDisabled ? 'disabled' : ''}
+                    class="inline-flex items-center justify-center w-8 h-8 rounded-lg border text-xs font-bold transition ${prevDisabled ? 'border-slate-100 text-slate-300 cursor-not-allowed bg-slate-50' : 'border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-[#106c38] hover:text-[#106c38] cursor-pointer bg-white'}"
+                    aria-label="Halaman sebelumnya">
+                    <i class="ph ph-caret-left"></i>
+                </button>
+            `;
+
+            pages.forEach(p => {
+                if (p === '...') {
+                    controlsHtml += `<span class="px-1.5 text-xs text-slate-400 font-semibold">…</span>`;
+                } else if (p === currentTablePage) {
+                    controlsHtml += `
+                        <button type="button" aria-current="page"
+                            class="inline-flex items-center justify-center min-w-[2rem] h-8 px-2.5 rounded-lg text-xs font-bold text-white bg-[#106c38] shadow-xs cursor-default">
+                            ${p}
+                        </button>
+                    `;
+                } else {
+                    controlsHtml += `
+                        <button type="button" onclick="goToTablePage(${p})"
+                            class="inline-flex items-center justify-center min-w-[2rem] h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-600 hover:bg-slate-50 hover:border-[#106c38] hover:text-[#106c38] transition cursor-pointer">
+                            ${p}
+                        </button>
+                    `;
+                }
+            });
+
+            controlsHtml += `
+                <button type="button" onclick="goToTablePage(${currentTablePage + 1})" ${nextDisabled ? 'disabled' : ''}
+                    class="inline-flex items-center justify-center w-8 h-8 rounded-lg border text-xs font-bold transition ${nextDisabled ? 'border-slate-100 text-slate-300 cursor-not-allowed bg-slate-50' : 'border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-[#106c38] hover:text-[#106c38] cursor-pointer bg-white'}"
+                    aria-label="Halaman berikutnya">
+                    <i class="ph ph-caret-right"></i>
+                </button>
+            `;
+
+            paginationControls.innerHTML = controlsHtml;
+        }
+
+        // Jalankan render chart & pagination tabel awal
         document.addEventListener('DOMContentLoaded', function () {
             const chartLabels   = @json($chartLabels);
             const chartCovers   = @json($chartCovers);
             const chartRingkasan = @json($chartRingkasan);
             renderChart(chartLabels, chartCovers, chartRingkasan);
+            renderTablePage(allStats, 1);
         });
     </script>
 </body>
