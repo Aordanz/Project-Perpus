@@ -65,6 +65,7 @@ Route::middleware(['pustakawan'])->group(function () {
     Route::post('/admin/tambah-user', [AdminController::class, 'tambahUserStore'])->name('admin.tambah-user.store');
     Route::delete('/admin/tambah-user/{id}', [AdminController::class, 'tambahUserDestroy'])->name('admin.tambah-user.destroy');
     Route::get('/admin/perkembangan', [AdminController::class, 'perkembangan'])->name('admin.perkembangan');
+    Route::get('/admin/perkembangan/user-books', [AdminController::class, 'perkembanganUserBooks'])->name('admin.perkembangan.user-books');
 
     // Admin: Ganti Password (semua user pustakawan)
     Route::get('/admin/ganti-password', [AdminController::class, 'gantiPasswordIndex'])->name('admin.ganti-password');
