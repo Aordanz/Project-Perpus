@@ -1065,6 +1065,7 @@ class AdminController extends Controller implements HasMiddleware
         Cache::forget('home_latest_book_ids_v2');
         Cache::forget('all_locations_list');
         Cache::forget('latest_book_ids_' . md5('|'));
+        Cache::forget('admin_perkembangan_supervisor_v1');
     }
 
     /**
@@ -1339,6 +1340,8 @@ class AdminController extends Controller implements HasMiddleware
             'notelp'              => null,
         ]);
 
+        Cache::forget('admin_perkembangan_supervisor_v1');
+
         return redirect()->route('admin.tambah-user')
             ->with('success', "User \"" . $validated['username'] . "\" berhasil ditambahkan (Kelompok Pustakawan idgroup 212)! Password default: " . $validated['username'] . "123 (tolong segera diganti).");
     }
@@ -1364,6 +1367,7 @@ class AdminController extends Controller implements HasMiddleware
         }
 
         DB::table('tbluser')->where('iduser', $id)->delete();
+        Cache::forget('admin_perkembangan_supervisor_v1');
 
         return redirect()->route('admin.tambah-user')
             ->with('success', "User \"" . ($user->username ?? $user->nama_lengkap) . "\" berhasil dihapus dari sistem.");
@@ -1617,245 +1621,325 @@ class AdminController extends Controller implements HasMiddleware
         }
 
         // =====================================================================
-        // VIEW SUPERVISOR (idgroup = 3) - Melihat semua perkembangan pustakawan
+        // VIEW SUPERVISOR (idgroup = 3) - Optimasi 2 Query Tunggal + Cache 5 Menit
         // =====================================================================
+        $supervisorPayload = Cache::remember('admin_perkembangan_supervisor_v1', 300, function () {
+            // 1. Ambil SEMUA user dengan role pustakawan
+            $semuaUser = DB::table('tbluser')
+                ->where('role', 'pustakawan')
+                ->select('iduser', 'username', 'nama_lengkap', 'keterangan')
+                ->orderBy('username')
+                ->get();
 
-        // ---- Ambil SEMUA user dengan role pustakawan sebagai basis ----
-        $semuaUser = DB::table('tbluser')
-            ->where('role', 'pustakawan')
-            ->select('iduser', 'username', 'nama_lengkap', 'keterangan')
-            ->orderBy('username')
-            ->get();
+            $pustakawanById  = [];
+            $pustakawanByKey = [];
+            $pustakawanIds   = [];
+            $pustakawanNames = [];
+            $usersList       = [];
 
-        // ---- Peta lookup khusus akun dengan role = 'pustakawan' ----
-        $pustakawanById = [];
-        $pustakawanByKey = [];
-        $mergedMapById = [];
-        foreach ($semuaUser as $u) {
-            $pustakawanById[$u->iduser] = $u;
-            if (!empty($u->username)) {
-                $pustakawanByKey[strtolower(trim($u->username))] = $u;
+            foreach ($semuaUser as $u) {
+                $id = (int) $u->iduser;
+                $pustakawanById[$id] = $u;
+                $pustakawanIds[] = $id;
+                if (!empty($u->username)) {
+                    $pustakawanByKey[strtolower(trim($u->username))] = $u;
+                    $pustakawanNames[] = $u->username;
+                }
+                if (!empty($u->nama_lengkap)) {
+                    $pustakawanByKey[strtolower(trim($u->nama_lengkap))] = $u;
+                    $pustakawanNames[] = $u->nama_lengkap;
+                }
+                $usersList[] = [
+                    'iduser'       => $id,
+                    'username'     => $u->username,
+                    'nama_lengkap' => $u->nama_lengkap ?? $u->username,
+                    'keterangan'   => $u->keterangan ?? '',
+                ];
             }
-            if (!empty($u->nama_lengkap)) {
-                $pustakawanByKey[strtolower(trim($u->nama_lengkap))] = $u;
+
+            $pustakawanIds   = array_values(array_unique($pustakawanIds));
+            $pustakawanNames = array_values(array_unique($pustakawanNames));
+
+            $resolvePustakawanId = function ($iduser, $userinput) use ($pustakawanById, $pustakawanByKey) {
+                $id = (int) $iduser;
+                if ($id > 0 && isset($pustakawanById[$id])) {
+                    return $id;
+                }
+                $key = strtolower(trim((string) $userinput));
+                if ($key !== '' && isset($pustakawanByKey[$key])) {
+                    return (int) $pustakawanByKey[$key]->iduser;
+                }
+                return null;
+            };
+
+            // Deduplikasi buku unik per (periode, user): [uid => [idmaster => true]]
+            $allCoverSeen   = [];
+            $yearCoverSeen  = [];
+            $monthCoverSeen = [];
+            $dayCoverSeen   = [];
+
+            $allRingSeen   = [];
+            $yearRingSeen  = [];
+            $monthRingSeen = [];
+            $dayRingSeen   = [];
+
+            if (!empty($pustakawanIds) || !empty($pustakawanNames)) {
+                $filterPustakawan = function ($q) use ($pustakawanIds, $pustakawanNames) {
+                    if (!empty($pustakawanIds)) {
+                        $q->whereIn('tblbuku.iduser', $pustakawanIds);
+                    }
+                    if (!empty($pustakawanNames)) {
+                        $q->orWhereIn('tblbuku.userinput', $pustakawanNames);
+                    }
+                };
+
+                // QUERY 1 (TUNGGAL): Cover milik pustakawan — mulai dari galeri_buku (jauh lebih ringan)
+                $coverRows = DB::table('galeri_buku')
+                    ->join('tblbuku', 'tblbuku.idmaster', '=', 'galeri_buku.book_id')
+                    ->where('galeri_buku.is_cover', '=', 1)
+                    ->whereNotNull('galeri_buku.image_path')
+                    ->where('galeri_buku.image_path', '!=', '')
+                    ->where($filterPustakawan)
+                    ->select(
+                        'tblbuku.idmaster',
+                        'tblbuku.iduser',
+                        'tblbuku.userinput',
+                        DB::raw('DATE(galeri_buku.created_at) as tgl')
+                    )
+                    ->get();
+
+                foreach ($coverRows as $row) {
+                    $uid = $resolvePustakawanId($row->iduser, $row->userinput);
+                    if (!$uid) continue;
+                    $mid = (string) $row->idmaster;
+
+                    $allCoverSeen[$uid][$mid] = true;
+                    if (!empty($row->tgl) && strlen($row->tgl) >= 10) {
+                        $y = substr($row->tgl, 0, 4);
+                        $m = substr($row->tgl, 0, 7);
+                        $d = substr($row->tgl, 0, 10);
+                        $yearCoverSeen[$y][$uid][$mid]   = true;
+                        $monthCoverSeen[$m][$uid][$mid]  = true;
+                        $dayCoverSeen[$d][$uid][$mid]    = true;
+                    }
+                }
+
+                // QUERY 2 (TUNGGAL): Ringkasan milik pustakawan — sudah pre-filter WHERE IN
+                $ringkasanRows = DB::table('tblbuku')
+                    ->where($filterPustakawan)
+                    ->whereNotNull('tblbuku.ringkasanbuku')
+                    ->where('tblbuku.ringkasanbuku', '!=', '')
+                    ->select(
+                        'tblbuku.idmaster',
+                        'tblbuku.iduser',
+                        'tblbuku.userinput',
+                        DB::raw('DATE(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) as tgl')
+                    )
+                    ->get();
+
+                foreach ($ringkasanRows as $row) {
+                    $uid = $resolvePustakawanId($row->iduser, $row->userinput);
+                    if (!$uid) continue;
+                    $mid = (string) $row->idmaster;
+
+                    $allRingSeen[$uid][$mid] = true;
+                    if (!empty($row->tgl) && strlen($row->tgl) >= 10) {
+                        $y = substr($row->tgl, 0, 4);
+                        $m = substr($row->tgl, 0, 7);
+                        $d = substr($row->tgl, 0, 10);
+                        $yearRingSeen[$y][$uid][$mid]   = true;
+                        $monthRingSeen[$m][$uid][$mid]  = true;
+                        $dayRingSeen[$d][$uid][$mid]    = true;
+                    }
+                }
             }
-            $mergedMapById[$u->iduser] = [
-                'iduser'           => $u->iduser,
-                'username'         => $u->username,
-                'nama_lengkap'     => $u->nama_lengkap,
-                'keterangan'       => $u->keterangan,
-                'jumlah_cover'     => 0,
-                'jumlah_ringkasan' => 0,
+
+            // Helper untuk membentuk peta counts ringkas: [iduser => [cover, ringkasan]]
+            $buildCompactCounts = function (array $coverMap, array $ringMap) {
+                $counts = [];
+                foreach ($coverMap as $uid => $books) {
+                    $counts[$uid] = [count($books), 0];
+                }
+                foreach ($ringMap as $uid => $books) {
+                    if (!isset($counts[$uid])) {
+                        $counts[$uid] = [0, count($books)];
+                    } else {
+                        $counts[$uid][1] = count($books);
+                    }
+                }
+                return $counts;
+            };
+
+            $allTimeCounts = $buildCompactCounts($allCoverSeen, $allRingSeen);
+
+            $namaBulan = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+                          'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+            $namaBulanSingkat = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+                                 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+            // 1. Tahunan
+            $yearKeys = array_unique(array_merge([date('Y')], array_keys($yearCoverSeen), array_keys($yearRingSeen)));
+            rsort($yearKeys, SORT_STRING);
+            $yearlyData = [];
+            foreach ($yearKeys as $yKey) {
+                $yearlyData[$yKey] = [
+                    'label'       => $yKey,
+                    'period_text' => 'Tahun ' . $yKey,
+                    'counts'      => $buildCompactCounts($yearCoverSeen[$yKey] ?? [], $yearRingSeen[$yKey] ?? []),
+                ];
+            }
+
+            // 2. Bulanan
+            $monthKeys = array_unique(array_merge([date('Y-m')], array_keys($monthCoverSeen), array_keys($monthRingSeen)));
+            rsort($monthKeys, SORT_STRING);
+            $monthlyData = [];
+            foreach ($monthKeys as $mKey) {
+                [$y, $mNum] = explode('-', $mKey);
+                $label = ($namaBulan[(int) $mNum] ?? $mNum) . ' ' . $y;
+                $monthlyData[$mKey] = [
+                    'label'       => $label,
+                    'period_text' => 'Bulan ' . $label,
+                    'counts'      => $buildCompactCounts($monthCoverSeen[$mKey] ?? [], $monthRingSeen[$mKey] ?? []),
+                ];
+            }
+
+            // 3. Harian (maksimal 90 hari aktif terbaru)
+            $todayKey = date('Y-m-d');
+            $dayKeys = array_unique(array_merge([$todayKey], array_keys($dayCoverSeen), array_keys($dayRingSeen)));
+            rsort($dayKeys, SORT_STRING);
+            $dayKeys = array_slice($dayKeys, 0, 90);
+            $dailyData = [];
+            foreach ($dayKeys as $dKey) {
+                $ts = strtotime($dKey);
+                $formattedDate = date('d', $ts) . ' ' . ($namaBulanSingkat[(int) date('n', $ts)] ?? date('m', $ts)) . ' ' . date('Y', $ts);
+                $dailyData[$dKey] = [
+                    'label'       => $dKey === $todayKey ? ($formattedDate . ' (Hari Ini)') : $formattedDate,
+                    'period_text' => 'Hari ' . $formattedDate,
+                    'counts'      => $buildCompactCounts($dayCoverSeen[$dKey] ?? [], $dayRingSeen[$dKey] ?? []),
+                ];
+            }
+
+            return [
+                'usersList'          => $usersList,
+                'allTimeCounts'      => $allTimeCounts,
+                'yearlyData'         => $yearlyData,
+                'monthlyData'        => $monthlyData,
+                'dailyData'          => $dailyData,
+                'totalUserTerdaftar' => count($usersList),
             ];
-        }
-
-        $resolvePustakawan = function ($iduser, $userinput) use ($pustakawanById, $pustakawanByKey) {
-            if ($iduser && isset($pustakawanById[$iduser])) {
-                return $pustakawanById[$iduser];
-            }
-            $key = strtolower(trim((string) $userinput));
-            if ($key !== '' && isset($pustakawanByKey[$key])) {
-                return $pustakawanByKey[$key];
-            }
-            return null;
-        };
-
-        $hasUserAttribution = function ($q) {
-            $q->where(function ($sub) {
-                $sub->whereNotNull('tblbuku.iduser')->where('tblbuku.iduser', '>', 0);
-            })->orWhere(function ($sub) {
-                $sub->whereNotNull('tblbuku.userinput')->where('tblbuku.userinput', '!=', '');
-            });
-        };
-
-        // ---- Statistik Cover per User (sinkron dengan personal: iduser / username / nama_lengkap, DISTINCT idmaster) ----
-        $coverStats = DB::table('tblbuku')
-            ->join('galeri_buku', function($join) {
-                $join->on('galeri_buku.book_id', '=', 'tblbuku.idmaster')
-                     ->where('galeri_buku.is_cover', '=', 1)
-                     ->whereNotNull('galeri_buku.image_path')
-                     ->where('galeri_buku.image_path', '!=', '');
-            })
-            ->where($hasUserAttribution)
-            ->select(
-                'tblbuku.iduser',
-                DB::raw('tblbuku.userinput as username'),
-                DB::raw('COUNT(DISTINCT tblbuku.idmaster) as jumlah_cover')
-            )
-            ->groupBy('tblbuku.iduser', 'tblbuku.userinput')
-            ->get();
-
-        foreach ($coverStats as $row) {
-            $matched = $resolvePustakawan($row->iduser, $row->username);
-            if ($matched) {
-                $mergedMapById[$matched->iduser]['jumlah_cover'] += (int) $row->jumlah_cover;
-            }
-        }
-
-        // ---- Statistik Ringkasan per User (sinkron dengan personal: iduser / username / nama_lengkap, DISTINCT idmaster) ----
-        $ringkasanStats = DB::table('tblbuku')
-            ->whereNotNull('tblbuku.ringkasanbuku')
-            ->where('tblbuku.ringkasanbuku', '!=', '')
-            ->where($hasUserAttribution)
-            ->select(
-                'tblbuku.iduser',
-                DB::raw('tblbuku.userinput as username'),
-                DB::raw('COUNT(DISTINCT tblbuku.idmaster) as jumlah_ringkasan')
-            )
-            ->groupBy('tblbuku.iduser', 'tblbuku.userinput')
-            ->get();
-
-        foreach ($ringkasanStats as $row) {
-            $matched = $resolvePustakawan($row->iduser, $row->username);
-            if ($matched) {
-                $mergedMapById[$matched->iduser]['jumlah_ringkasan'] += (int) $row->jumlah_ringkasan;
-            }
-        }
-
-        $mergedMap = array_values($mergedMapById);
-
-        // Sort by total (cover+ringkasan) descending
-        usort($mergedMap, function($a, $b) {
-            return ($b['jumlah_cover'] + $b['jumlah_ringkasan']) <=> ($a['jumlah_cover'] + $a['jumlah_ringkasan']);
         });
 
-        $stats = collect($mergedMap);
+        return view('admin.perkembangan', $supervisorPayload);
+    }
 
-        // Data untuk grafik: top 10 user yang sudah berkontribusi (cover+ringkasan > 0)
-        $statsForChart  = $stats->filter(fn($u) => ($u['jumlah_cover'] + $u['jumlah_ringkasan']) > 0)->take(10);
-        $chartLabels    = $statsForChart->pluck('username')->values()->toArray();
-        $chartCovers    = $statsForChart->pluck('jumlah_cover')->values()->toArray();
-        $chartRingkasan = $statsForChart->pluck('jumlah_ringkasan')->values()->toArray();
+    /**
+     * Endpoint JSON untuk melihat daftar buku yang ditambahkan/diperbarui oleh seorang pustakawan
+     * pada periode tertentu (dipanggil saat supervisor mengklik baris pustakawan).
+     */
+    public function perkembanganUserBooks(Request $request)
+    {
+        if (!auth()->check() || (int) auth()->user()->idgroup !== 3) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
+        }
 
-        // ---- Data Bulanan (khusus akun dengan role = 'pustakawan') ----
-        // Ringkasan per bulan per user
-        $ringkasanBulanan = DB::table('tblbuku')
-            ->whereNotNull('tblbuku.ringkasanbuku')
-            ->where('tblbuku.ringkasanbuku', '!=', '')
-            ->where($hasUserAttribution)
-            ->whereNotNull(DB::raw('COALESCE(tblbuku.tgledit, tblbuku.tglinput)'))
-            ->select(
-                DB::raw('YEAR(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) as tahun'),
-                DB::raw('MONTH(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) as bulan'),
-                'tblbuku.iduser',
-                DB::raw('tblbuku.userinput as username'),
-                DB::raw('COUNT(DISTINCT tblbuku.idmaster) as jumlah_ringkasan')
-            )
-            ->groupBy(
-                DB::raw('YEAR(COALESCE(tblbuku.tgledit, tblbuku.tglinput))'),
-                DB::raw('MONTH(COALESCE(tblbuku.tgledit, tblbuku.tglinput))'),
-                'tblbuku.iduser',
-                'tblbuku.userinput'
-            )
-            ->orderBy('tahun', 'desc')
-            ->orderBy('bulan', 'desc')
-            ->get();
+        $iduser = (int) $request->query('iduser', 0);
+        $mode   = $request->query('mode', 'year'); // day | month | year | all
+        $period = $request->query('period', 'all');
 
-        // Cover per bulan per user (via galeri_buku.created_at)
-        $coverBulanan = DB::table('tblbuku')
-            ->join('galeri_buku', function($join) {
+        $targetUser = DB::table('tbluser')
+            ->where('iduser', $iduser)
+            ->where('role', 'pustakawan')
+            ->select('iduser', 'username', 'nama_lengkap', 'keterangan')
+            ->first();
+
+        if (!$targetUser) {
+            return response()->json(['message' => 'Pustakawan tidak ditemukan.'], 404);
+        }
+
+        $targetUsername    = $targetUser->username;
+        $targetNamaLengkap = $targetUser->nama_lengkap;
+
+        $query = DB::table('tblbuku')
+            ->leftJoin('galeri_buku', function($join) {
                 $join->on('galeri_buku.book_id', '=', 'tblbuku.idmaster')
                      ->where('galeri_buku.is_cover', '=', 1)
                      ->whereNotNull('galeri_buku.image_path')
                      ->where('galeri_buku.image_path', '!=', '');
             })
-            ->where($hasUserAttribution)
-            ->whereNotNull('galeri_buku.created_at')
+            ->where(function ($q) use ($iduser, $targetUsername, $targetNamaLengkap) {
+                $q->where('tblbuku.iduser', $iduser)
+                  ->orWhere('tblbuku.userinput', $targetUsername);
+                if (!empty($targetNamaLengkap)) {
+                    $q->orWhere('tblbuku.userinput', $targetNamaLengkap);
+                }
+            })
+            ->where(function ($q) use ($mode, $period) {
+                $q->where(function ($qCover) use ($mode, $period) {
+                    $qCover->whereNotNull('galeri_buku.image_path')
+                           ->where('galeri_buku.image_path', '!=', '');
+                    if ($mode === 'day' && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $period)) {
+                        $qCover->whereDate('galeri_buku.created_at', $period);
+                    } elseif ($mode === 'month' && preg_match('/^(\d{4})-(\d{2})$/', (string) $period, $m)) {
+                        $qCover->whereYear('galeri_buku.created_at', (int) $m[1])
+                               ->whereMonth('galeri_buku.created_at', (int) $m[2]);
+                    } elseif ($mode === 'year' && preg_match('/^\d{4}$/', (string) $period)) {
+                        $qCover->whereYear('galeri_buku.created_at', (int) $period);
+                    }
+                })->orWhere(function ($qRingkasan) use ($mode, $period) {
+                    $qRingkasan->whereNotNull('tblbuku.ringkasanbuku')
+                               ->where('tblbuku.ringkasanbuku', '!=', '');
+                    if ($mode === 'day' && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $period)) {
+                        $qRingkasan->whereRaw('DATE(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) = ?', [$period]);
+                    } elseif ($mode === 'month' && preg_match('/^(\d{4})-(\d{2})$/', (string) $period, $m)) {
+                        $qRingkasan->whereRaw('YEAR(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) = ? AND MONTH(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) = ?', [(int) $m[1], (int) $m[2]]);
+                    } elseif ($mode === 'year' && preg_match('/^\d{4}$/', (string) $period)) {
+                        $qRingkasan->whereRaw('YEAR(COALESCE(tblbuku.tgledit, tblbuku.tglinput)) = ?', [(int) $period]);
+                    }
+                });
+            })
             ->select(
-                DB::raw('YEAR(galeri_buku.created_at) as tahun'),
-                DB::raw('MONTH(galeri_buku.created_at) as bulan'),
-                'tblbuku.iduser',
-                DB::raw('tblbuku.userinput as username'),
-                DB::raw('COUNT(DISTINCT tblbuku.idmaster) as jumlah_cover')
+                'tblbuku.idmaster',
+                'tblbuku.judul_buku',
+                'tblbuku.nopanggil',
+                'tblbuku.ringkasanbuku',
+                DB::raw('MAX(COALESCE(galeri_buku.created_at, tblbuku.tgledit, tblbuku.tglinput)) as tgl_aktivitas'),
+                DB::raw('MAX(galeri_buku.image_path) as cover_image')
             )
             ->groupBy(
-                DB::raw('YEAR(galeri_buku.created_at)'),
-                DB::raw('MONTH(galeri_buku.created_at)'),
-                'tblbuku.iduser',
-                'tblbuku.userinput'
+                'tblbuku.idmaster',
+                'tblbuku.judul_buku',
+                'tblbuku.nopanggil',
+                'tblbuku.ringkasanbuku'
             )
-            ->orderBy('tahun', 'desc')
-            ->orderBy('bulan', 'desc')
+            ->orderByDesc(DB::raw('MAX(COALESCE(galeri_buku.created_at, tblbuku.tgledit, tblbuku.tglinput))'))
+            ->limit(100)
             ->get();
 
-        // Gabungkan data bulanan ke satu struktur: ['YYYY-MM' => ['label' => '...', 'users' => [...]]]
-        $monthlyData = [];
-        $namaBulan   = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
-                        'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
-
-        foreach ($ringkasanBulanan as $r) {
-            $matched = $resolvePustakawan($r->iduser, $r->username);
-            if (!$matched) {
-                continue;
+        $books = $query->map(function ($b) {
+            $hasCover = !empty($b->cover_image);
+            $hasRingkasan = !empty(trim(strip_tags((string) $b->ringkasanbuku)));
+            $coverUrl = null;
+            if ($hasCover) {
+                $coverUrl = str_starts_with($b->cover_image, 'http')
+                    ? $b->cover_image
+                    : asset('covers/' . basename($b->cover_image));
             }
+            return [
+                'idmaster'      => $b->idmaster,
+                'judul_buku'    => $b->judul_buku ?: '(Tanpa Judul)',
+                'nopanggil'     => $b->nopanggil ?: '-',
+                'has_cover'     => $hasCover,
+                'has_ringkasan' => $hasRingkasan,
+                'cover_url'     => $coverUrl,
+                'tgl_aktivitas' => $b->tgl_aktivitas ? date('d M Y, H:i', strtotime($b->tgl_aktivitas)) : '-',
+                'edit_url'      => route('admin.books.edit', $b->idmaster),
+                'detail_url'    => route('books.show', $b->idmaster),
+            ];
+        })->values();
 
-            $key = sprintf('%04d-%02d', $r->tahun, $r->bulan);
-            if (!isset($monthlyData[$key])) {
-                $monthlyData[$key] = [
-                    'label' => $namaBulan[$r->bulan] . ' ' . $r->tahun,
-                    'users' => [],
-                ];
-            }
-
-            $uname = $matched->username;
-            if (!isset($monthlyData[$key]['users'][$uname])) {
-                $monthlyData[$key]['users'][$uname] = [
-                    'username'        => $uname,
-                    'nama_lengkap'    => $matched->nama_lengkap ?? $uname,
-                    'keterangan'      => $matched->keterangan ?? '',
-                    'jumlah_ringkasan'=> 0,
-                    'jumlah_cover'    => 0,
-                ];
-            }
-            $monthlyData[$key]['users'][$uname]['jumlah_ringkasan'] += (int) $r->jumlah_ringkasan;
-        }
-
-        foreach ($coverBulanan as $c) {
-            $matched = $resolvePustakawan($c->iduser, $c->username);
-            if (!$matched) {
-                continue;
-            }
-
-            $key = sprintf('%04d-%02d', $c->tahun, $c->bulan);
-            if (!isset($monthlyData[$key])) {
-                $monthlyData[$key] = [
-                    'label' => $namaBulan[$c->bulan] . ' ' . $c->tahun,
-                    'users' => [],
-                ];
-            }
-
-            $uname = $matched->username;
-            if (!isset($monthlyData[$key]['users'][$uname])) {
-                $monthlyData[$key]['users'][$uname] = [
-                    'username'        => $uname,
-                    'nama_lengkap'    => $matched->nama_lengkap ?? $uname,
-                    'keterangan'      => $matched->keterangan ?? '',
-                    'jumlah_ringkasan'=> 0,
-                    'jumlah_cover'    => 0,
-                ];
-            }
-            $monthlyData[$key]['users'][$uname]['jumlah_cover'] += (int) $c->jumlah_cover;
-        }
-
-        // Urutkan data user per bulan berdasarkan total kontribusi DESC
-        foreach ($monthlyData as $key => &$m) {
-            $userList = array_values($m['users']);
-            usort($userList, function($a, $b) {
-                return ($b['jumlah_cover'] + $b['jumlah_ringkasan']) <=> ($a['jumlah_cover'] + $a['jumlah_ringkasan']);
-            });
-            $m['users'] = $userList;
-            $m['total_cover'] = array_sum(array_column($userList, 'jumlah_cover'));
-            $m['total_ringkasan'] = array_sum(array_column($userList, 'jumlah_ringkasan'));
-        }
-        unset($m);
-
-        // Sort descending by year-month
-        krsort($monthlyData);
-
-        $totalUserTerdaftar = $semuaUser->count();
-
-        return view('admin.perkembangan', compact(
-            'stats', 'chartLabels', 'chartCovers', 'chartRingkasan', 'monthlyData', 'totalUserTerdaftar'
-        ));
+        return response()->json([
+            'user'  => $targetUser,
+            'books' => $books,
+        ]);
     }
 }
