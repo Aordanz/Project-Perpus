@@ -1223,6 +1223,7 @@
             }
 
             function closeModalHasil() {
+                clearSearchModalState();
                 modalHasilContent.classList.remove('scale-100', 'opacity-100');
                 modalHasilContent.classList.add('scale-95', 'opacity-0');
                 setTimeout(() => {
@@ -1250,11 +1251,13 @@
             });
 
             // State variables for Server-side Pagination
+            const SEARCH_MODAL_STATE_KEY = 'opac_home_search_modal_state';
             let currentPage = 1;
             let perPage = 5;
             let totalBooks = 0;
             let totalPages = 0;
             let currentSearchBaseUrl = '';
+            let pendingRestoreScrollTop = 0;
 
             const searchInput = document.getElementById('modal-hasil-search');
             const clearSearchBtn = document.getElementById('modal-hasil-search-clear');
@@ -1265,6 +1268,45 @@
             const modalHasilTitle = document.getElementById('modal-hasil-title');
             const modalHasilSubtitle = document.getElementById('modal-hasil-subtitle');
             const modalHasilIcon = document.getElementById('modal-hasil-icon');
+
+            function saveSearchModalState() {
+                if (!currentSearchBaseUrl || !modalHasil || modalHasil.classList.contains('hidden')) return;
+                try {
+                    const modalBody = document.getElementById('modal-hasil-body');
+                    const mainQInput = document.querySelector('#main-search-form input[name="q"]');
+                    sessionStorage.setItem(SEARCH_MODAL_STATE_KEY, JSON.stringify({
+                        baseUrl: currentSearchBaseUrl,
+                        page: currentPage,
+                        perPage: perPage,
+                        modalSearch: searchInput ? searchInput.value : '',
+                        title: modalHasilTitle ? modalHasilTitle.innerText : '',
+                        subtitle: modalHasilSubtitle ? modalHasilSubtitle.innerText : '',
+                        iconClass: modalHasilIcon ? modalHasilIcon.className : '',
+                        fromSpesifik: !!fromSpesifik,
+                        mainQuery: mainQInput ? mainQInput.value : '',
+                        scrollTop: modalBody ? modalBody.scrollTop : 0,
+                        savedAt: Date.now()
+                    }));
+                } catch (err) {
+                    // Ignore storage quota/privacy errors
+                }
+            }
+
+            function clearSearchModalState() {
+                try {
+                    sessionStorage.removeItem(SEARCH_MODAL_STATE_KEY);
+                } catch (err) {}
+            }
+
+            // Simpan posisi scroll terakhir tepat sebelum user klik salah satu buku di popup hasil
+            const modalHasilContainerEl = document.getElementById('modal-hasil-container');
+            if (modalHasilContainerEl) {
+                modalHasilContainerEl.addEventListener('click', function (e) {
+                    if (e.target.closest('a[href]')) {
+                        saveSearchModalState();
+                    }
+                });
+            }
 
             function resetDropdownUI(value) {
                 if (perPageSelect) {
@@ -1552,6 +1594,16 @@
 
                         if (loading) loading.classList.add('hidden');
                         if (container) container.classList.remove('hidden');
+
+                        if (pendingRestoreScrollTop > 0) {
+                            const modalBody = document.getElementById('modal-hasil-body');
+                            if (modalBody) {
+                                modalBody.scrollTop = pendingRestoreScrollTop;
+                            }
+                            pendingRestoreScrollTop = 0;
+                        }
+
+                        saveSearchModalState();
                     })
                     .catch(err => {
                         console.error('Error loading location results:', err);
@@ -1757,6 +1809,58 @@
                     });
                 });
             }
+
+            // Pulihkan popup hasil pencarian jika user kembali (Back) dari halaman detail buku
+            // dan browser melakukan reload ulang (tidak menggunakan BFCache)
+            (function restoreSearchModalIfReturning() {
+                try {
+                    const raw = sessionStorage.getItem(SEARCH_MODAL_STATE_KEY);
+                    if (!raw) return;
+
+                    const navEntries = performance.getEntriesByType ? performance.getEntriesByType('navigation') : [];
+                    const navType = navEntries.length > 0 ? navEntries[0].type : '';
+                    const cameFromBookDetail = document.referrer && document.referrer.includes('/books/');
+                    const isBackNav = navType === 'back_forward' || cameFromBookDetail;
+
+                    if (!isBackNav) {
+                        clearSearchModalState();
+                        return;
+                    }
+
+                    const state = JSON.parse(raw);
+                    const maxAgeMs = 30 * 60 * 1000; // 30 menit
+                    if (!state || !state.baseUrl || (Date.now() - (state.savedAt || 0) > maxAgeMs)) {
+                        clearSearchModalState();
+                        return;
+                    }
+
+                    if (modalHasilTitle && state.title) modalHasilTitle.innerText = state.title;
+                    if (modalHasilSubtitle && state.subtitle) modalHasilSubtitle.innerText = state.subtitle;
+                    if (modalHasilIcon && state.iconClass) modalHasilIcon.className = state.iconClass;
+
+                    const mainQInput = document.querySelector('#main-search-form input[name="q"]');
+                    if (mainQInput && typeof state.mainQuery === 'string') {
+                        mainQInput.value = state.mainQuery;
+                    }
+
+                    if (searchInput && typeof state.modalSearch === 'string') {
+                        searchInput.value = state.modalSearch;
+                        if (clearSearchBtn) {
+                            clearSearchBtn.classList.toggle('hidden', state.modalSearch.trim() === '');
+                        }
+                    }
+
+                    currentPage = parseInt(state.page, 10) || 1;
+                    perPage = parseInt(state.perPage, 10) || 5;
+                    resetDropdownUI(perPage);
+                    pendingRestoreScrollTop = parseInt(state.scrollTop, 10) || 0;
+
+                    openModalHasil(!!state.fromSpesifik);
+                    loadLocationResults(state.baseUrl);
+                } catch (err) {
+                    clearSearchModalState();
+                }
+            })();
 
             // Mobile locations carousel & expand functionality
             const track = document.getElementById('mobile-carousel-track');
@@ -2037,10 +2141,11 @@
         });
     </script>
     <script>
-        // BFCache fix: if loaded from back/forward cache, reload to prevent blank screen
+        // BFCache handler: pertahankan state popup pencarian saat tombol Kembali ditekan
+        // (jangan paksa reload agar popup Hasil Pencarian tidak langsung tertutup)
         window.addEventListener("pageshow", function(event) {
-            if (event.persisted) {
-                window.location.reload();
+            if (window.NProgress) {
+                NProgress.done();
             }
         });
     </script>
