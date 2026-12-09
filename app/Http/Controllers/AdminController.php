@@ -195,10 +195,47 @@ class AdminController extends Controller implements HasMiddleware
     /**
      * Show the admin 'Tambah Cover' page.
      */
+    /**
+     * Hitung jumlah total eksemplar dan eksemplar tersedia (kodestatus_eksemplar = 'TSD')
+     * dalam 1 query agregasi GROUP BY ringan tanpa memuat objek Item ke memori PHP.
+     */
+    private function attachBookItemCounts($books): void
+    {
+        $collection = $books instanceof \Illuminate\Pagination\AbstractPaginator
+            ? $books->getCollection()
+            : collect($books);
+
+        $validMasterIds = $collection
+            ->pluck('idmaster')
+            ->filter(fn ($id) => !empty(trim((string) $id)) && trim((string) $id) !== '0')
+            ->unique()
+            ->values();
+
+        $itemCounts = $validMasterIds->isNotEmpty()
+            ? DB::table('tbleksemplar')
+                ->whereIn('idmaster', $validMasterIds)
+                ->select(
+                    'idmaster',
+                    DB::raw('COUNT(*) as total_copies'),
+                    DB::raw("SUM(CASE WHEN UPPER(TRIM(COALESCE(kodestatus_eksemplar, ''))) = 'TSD' THEN 1 ELSE 0 END) as available_copies")
+                )
+                ->groupBy('idmaster')
+                ->get()
+                ->keyBy('idmaster')
+            : collect();
+
+        foreach ($collection as $book) {
+            $key = trim((string) ($book->idmaster ?? ''));
+            $row = ($key !== '' && $key !== '0') ? $itemCounts->get($book->idmaster) : null;
+            $book->setAttribute('items_count', $row ? (int) $row->total_copies : 0);
+            $book->setAttribute('available_items_count', $row ? (int) $row->available_copies : 0);
+        }
+    }
+
     public function tambahCoverIndex(Request $request)
     {
-        // Query books with search
-        $query = Book::with(['images', 'items.location'])->latest();
+        // Query books with search (hanya eager-load images; eksemplar dihitung via 1 query agregasi)
+        $query = Book::with('images')->latest();
 
         if ($request->filled('search')) {
             $search = $request->search;
@@ -263,6 +300,7 @@ class AdminController extends Controller implements HasMiddleware
         }
 
         $books = $query->paginate($perPage)->withQueryString();
+        $this->attachBookItemCounts($books);
         $locations = Location::orderByRaw("CASE WHEN lokasi = 'Belum Ada Lokasi' THEN 1 ELSE 2 END")
             ->orderBy('lokasi', 'asc')
             ->get();
@@ -277,7 +315,7 @@ class AdminController extends Controller implements HasMiddleware
 
     public function tambahRingkasanIndex(Request $request)
     {
-        $query = Book::with(['items.location'])->latest();
+        $query = Book::with('images')->latest();
 
         if ($request->filled('search')) {
             $search = $request->search;
@@ -344,6 +382,7 @@ class AdminController extends Controller implements HasMiddleware
         }
 
         $books = $query->paginate($perPage)->withQueryString();
+        $this->attachBookItemCounts($books);
         $locations = Location::orderByRaw("CASE WHEN lokasi = 'Belum Ada Lokasi' THEN 1 ELSE 2 END")
             ->orderBy('lokasi', 'asc')
             ->get();

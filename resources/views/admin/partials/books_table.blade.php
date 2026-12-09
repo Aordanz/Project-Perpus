@@ -45,8 +45,8 @@
                     <!-- Copies Count & Available -->
                     <td class="px-5 py-4 text-center">
                         @php
-                            $copies = $book->items->count();
-                            $avail = $book->items->where('status', 'Tersedia')->count();
+                            $copies = (int) ($book->items_count ?? 0);
+                            $avail = (int) ($book->available_items_count ?? 0);
                         @endphp
                         <span class="inline-flex items-center gap-1 bg-[#106c38]/5 text-usu-green font-bold px-2.5 py-0.5 rounded-full text-xs">
                             {{ $avail }} / {{ $copies }} {{ __('Tersedia') }}
